@@ -1,9 +1,16 @@
 {
-  "name": "@local/dsh-video-publisher",
+  "name": "@zhipeiAI/dsh-video-release",
   "version": "1.0.0",
-  "private": true,
+  "private": false,
   "description": "视频发布台：上传、标题标签、定时发布、合集，带左侧栏入口",
-  "type": "module",
+  "type": "module",  
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zhipeiai/dsh-video-release.git"
+  },
+  "homepage": "https://github.com/zhipeiAI/dsh-video-release#readme",
+  "keywords": ["dsh-plugin", "dsh", "douyin", "xiaohongshu", "video-publisher"],
+  "license": "Apache-2.0",
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
