@@ -1,7 +1,10 @@
 # 视频发布台 · DSH 插件
 
 给 [DeepSeek Harness](https://github.com/deepseek-ai) 用的一块侧边栏面板：把一条视频的标题、标签、合集、定时时间填好，交给浏览器里的自动化流程，一键提交到 **抖音 / 视频号 / 小红书**，发布前逐项核对、发布后回后台确认。
-
+> 安装命令：
+```bash
+dsh plugin add github:zhipeiAI/dsh-video-release
+```
 > 这是一个「本机自动化」插件：它不调用任何平台的私有开放接口，而是在你自己的浏览器里用 CDP 操作真实的发布页面。所有登录态都在你本机的浏览器 profile 里，插件本身不保存账号密码。
 
 ## 功能
@@ -26,10 +29,10 @@
 
 ## 安装
 
-插件是以「本地路径」形式挂进 DSH 的：
+插件是以「GitHub 地址」形式挂进 DSH 的：
 
 ```text
-plugin_manager  install_bundle  D:\你的路径\dsh-video-publisher
+dsh plugin add github:zhipeiAI/dsh-video-release
 ```
 
 装好后是 `include:video-publisher`，可在 DSH 的插件管理里启用/停用。
