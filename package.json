@@ -8,7 +8,7 @@
     "type": "git",
     "url": "https://github.com/zhipeiai/dsh-video-release.git"
   },
-  "homepage": "https://github.com/zhipeiAI/dsh-video-release#readme",
+  "homepage": "https://github.com/zhipeiai/dsh-video-release#readme",
   "keywords": ["dsh-plugin", "dsh", "douyin", "xiaohongshu", "video-publisher"],
   "license": "Apache-2.0",
   "main": "./index.js",
