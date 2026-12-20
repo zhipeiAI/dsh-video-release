@@ -117,6 +117,8 @@ window.__ModuleLoader__.load({
       browserClose: '关闭浏览器',
       browserShow: '把浏览器调到最前',
       hintBrowserShow: '浏览器现在一直留在桌面上（不再挪到屏幕外）。发布时如果想看一眼或者手动接管，点「把浏览器调到最前」，窗口会置前，正在跑的流程不会中断。',
+      browserImportProfile: '导入 Chrome 登录态',
+      hintBrowserImportProfile: '插件启动的 Chrome 用独立登录目录（Chrome 136+ 不允许对日常 profile 开调试端口），所以平时 Chrome 里的登录不会带过来。点这个会把 Chrome 的 Cookie、登录数据复制进插件专用目录；先完全退出 Chrome，再点。',
       hintPickPlatform: '先在上面勾选要发的平台，勾了哪个才会出现它自己的发布时间。',
       hintBrowserRestart: '如果浏览器本身开着但没带调试端口，点这个：会先关掉再带端口打开，登录状态不会丢',
       labelDefaultPlatforms: '新视频默认平台',
@@ -665,6 +667,15 @@ window.__ModuleLoader__.load({
             /* 同步失败不影响浏览器的操作结果 */
           }
         }
+      })
+
+      // 把日常 Chrome 的登录态导进插件专用 profile：插件不共用 Chrome 默认目录，
+      // 所以「平时浏览器里登录过」不等于自动化窗口里也登录了。
+      const handleImportProfile = () => run('importProfile', async () => {
+        const yes = window.confirm('导入前请先把 Chrome 完全退出（任务栏里的窗口也关掉），否则 Cookie 被占用会复制失败。继续吗？')
+        if (!yes) return
+        const value = await request('importProfile', {})
+        say(value.message || (value.ok ? '已导入' : '导入失败'), !value.ok)
       })
 
       const handleUnschedule = () => run('unschedule', async () => {
@@ -1328,6 +1339,7 @@ window.__ModuleLoader__.load({
                   h('button', { type: 'button', className: 'vp-btn primary', onClick: () => handleBrowser('open'), disabled: Boolean(busy) }, DICT.browserOpen),
                   h('button', { type: 'button', className: 'vp-btn', onClick: () => handleBrowser('show'), disabled: Boolean(busy) }, DICT.browserShow),
                   h('button', { type: 'button', className: 'vp-btn', onClick: () => handleBrowser('restart'), disabled: Boolean(busy) }, DICT.browserRestart),
+                  h('button', { type: 'button', className: 'vp-btn', onClick: handleImportProfile, disabled: Boolean(busy) }, DICT.browserImportProfile),
                   h('button', { type: 'button', className: 'vp-btn danger', onClick: () => handleBrowser('close'), disabled: Boolean(busy) }, DICT.browserClose),
                 ),
               ),

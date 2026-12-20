@@ -3,7 +3,7 @@
 // 最后按调用方的 mode 决定是点发布还是停在表单上。
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 const LAUNCH_WAIT_MS = 25000
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -15,14 +15,25 @@ const DEFAULT_CHROME_PROFILE = join(HOME_DIR, 'AppData', 'Local', 'VideoPublishe
 let currentProfile = ''
 let currentBrowser = '360se'
 
-/** 由启动目录推断该用哪个 profile（Chrome 用专用目录，360se 用它原生的 User Data）。 */
+/** 从 exe 路径判断浏览器类型：chrome / 360ChromeX / 360se。 */
+function kindOf(exe) {
+  const base = String(exe || '').toLowerCase()
+  if (/[\\/]360chromex\.exe$/.test(base)) return '360ChromeX'
+  if (/[\\/]chrome\.exe$/.test(base)) return 'chrome'
+  return '360se'
+}
+
+/** 由启动目录推断该用哪个 profile（Chrome 用专用目录，360se 用它原生 User Data，360ChromeX 用安装目录旁的 User Data）。 */
 export function profileFor(dir) {
   const exe = exeOf(dir)
-  return /chrome\.exe$/i.test(exe) ? DEFAULT_CHROME_PROFILE : DEFAULT_360_PROFILE
+  const kind = kindOf(exe)
+  if (kind === 'chrome') return DEFAULT_CHROME_PROFILE
+  if (kind === '360ChromeX') return join(dirname(dir || ''), 'User Data')
+  return DEFAULT_360_PROFILE
 }
 
 function exeOf(dir) {
-  const candidates = ['360se.exe', '360se6.exe', 'chrome.exe']
+  const candidates = ['360ChromeX.exe', '360se.exe', '360se6.exe', 'chrome.exe']
   for (const name of candidates) {
     const full = join(dir || '', name)
     if (dir && existsSync(full)) return full
@@ -634,13 +645,13 @@ true
 
 export async function launch({ dir, port, startUrl, kill = false, restart = true, profile = '' }) {
   const exe = exeOf(dir)
-  if (!exe) throw new Error(`没有在 ${dir || '(未设置)'} 里找到浏览器（360se.exe 或 chrome.exe），请到「发布设置 → 浏览器」改目录`)
+  if (!exe) throw new Error(`没有在 ${dir || '(未设置)'} 里找到浏览器（360ChromeX.exe / 360se.exe / chrome.exe），请到「发布设置 → 浏览器」改目录`)
   // 换浏览器（2026-12-14 用户要求从 360se 换成 Chrome）：
   // 进程名、profile 目录、关闭方式都要跟着 exe 走，否则会去杀人家日常用的 Chrome。
-  const isChrome = /chrome\.exe$/i.test(exe)
-  const profileDir = profile || (isChrome ? DEFAULT_CHROME_PROFILE : DEFAULT_360_PROFILE)
+  const kind = kindOf(exe)
+  const profileDir = profile || (kind === 'chrome' ? DEFAULT_CHROME_PROFILE : kind === '360ChromeX' ? profileFor(dir) : DEFAULT_360_PROFILE)
   currentProfile = profileDir
-  currentBrowser = isChrome ? 'chrome' : '360se'
+  currentBrowser = kind
   if (kill) await closeAll(port)
   const existing = await version(port)
   if (existing) {
@@ -648,7 +659,10 @@ export async function launch({ dir, port, startUrl, kill = false, restart = true
     await showWindow(port, true).catch(() => false)
     return { ok: true, reused: true, exe, browser: existing.Browser }
   }
-  const running = await hasOurProcess(profileDir)
+  // 360se 是用户日常在用的浏览器，启动时命令行里没有 --user-data-dir，
+  // 按 profile 匹配会漏掉它 → 误判「没开」→ spawn 后被单实例接管、干脆没有调试端口。
+  // 所以再按进程名兜一层：只要这个浏览器开着但没端口，就当作「需要重启」。
+  const running = (await hasOurProcess(profileDir)) || (await hasProcess(currentBrowser))
   let restarted = false
   if (running && !existing) {
     if (!restart) {
@@ -754,7 +768,7 @@ async function hasOurProcess(profile) {
     const out = await new Promise((resolve) => {
       execFile(
         'powershell',
-        ['-NoProfile', '-Command', `Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(chrome|360se|360se6)\\.exe$' -and $_.CommandLine -like '*${want.replace(/'/g, "''")}*' } | Select-Object -ExpandProperty ProcessId`],
+        ['-NoProfile', '-Command', `Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(chrome|360se|360se6|360ChromeX)\\.exe$' -and $_.CommandLine -like '*${want.replace(/'/g, "''")}*' } | Select-Object -ExpandProperty ProcessId`],
         { windowsHide: true },
         (err, stdout) => resolve(err ? '' : String(stdout)),
       )
@@ -773,7 +787,7 @@ export async function closeAll(port, profile = currentProfile) {
     // 不再按进程名杀（那样会连用户正在用的浏览器一起关掉）。
     try {
       const script = [
-        `$targets = Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(chrome|360se|360se6)\\.exe$' -and $_.CommandLine -like '*${want.replace(/'/g, "''")}*' }`,
+        `$targets = Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(chrome|360se|360se6|360ChromeX)\\.exe$' -and $_.CommandLine -like '*${want.replace(/'/g, "''")}*' }`,
         'foreach ($p in $targets) { try { taskkill /F /PID $p.ProcessId | Out-Null } catch {} }',
       ].join('; ')
       execFileSync('powershell', ['-NoProfile', '-Command', script], { windowsHide: true, stdio: 'ignore' })
@@ -782,9 +796,20 @@ export async function closeAll(port, profile = currentProfile) {
       if (!(await hasOurProcess(want))) break
       await sleep(300)
     }
+    // 用默认 profile 起的 360se 命令行里没有 profile 路径，上面那一轮杀不到它；
+    // 端口要开出来只能整个重启，这里按进程名兜底关一次（只会关我们正在用的这个浏览器）。
+    if (await hasProcess(currentBrowser)) {
+      try {
+        execFileSync('taskkill', ['/F', '/T', '/IM', `${currentBrowser}.exe`], { windowsHide: true, stdio: 'ignore' })
+      } catch {}
+      for (let i = 0; i < 25; i++) {
+        if (!(await hasProcess(currentBrowser))) break
+        await sleep(300)
+      }
+    }
   } else {
     // 老路径（没设置 profile 时）保留按进程名关，兼容第一次升级前的状态。
-    for (const name of ['360se.exe', '360se6.exe']) {
+    for (const name of ['360se.exe', '360se6.exe', '360ChromeX.exe']) {
       try {
         execFileSync('taskkill', ['/F', '/T', '/IM', name], { windowsHide: true, stdio: 'ignore' })
       } catch {}
@@ -2431,18 +2456,10 @@ export async function publishDouyin({ port, item, mode, steps, stopBeforeClick =
     },
   })
   const ok = Boolean(settle && settle.ok)
-  let queue = null
-  if (ok) {
-    const alive = await Promise.race([
-      evaluate(session, '1 + 1').then(() => true).catch(() => false),
-      sleep(8000).then(() => false),
-    ])
-    if (alive) {
-      queue = await waitPublishQueueDone(session, step)
-    } else {
-      step('发布页还在转圈（页面 JS 暂时没响应），不看右下角进度了，直接去内容管理核对')
-    }
-  }
+  // 用户口径（m09325 / m10014 以来多次）：点完「发布」不再解析发布页、不刷新、不等右下角进度，
+  // 直接去内容管理核对是否进了定时发布。旧代码在这里串 waitPublishQueueDone，页面提交时 JS 一卡
+  // evaluate 就挂住（5 分钟无新动作被看门狗判卡住，其实平台已提交）。
+  if (ok) step('不看发布页进度，直接去内容管理核对')
   const toast = (settle && settle.toast) || ''
   if (ok && !stopBeforeClick) {
     // 发布页还在转圈时，在同一个页面里读列表必然挂住 → 另开标签页去内容管理核对。
@@ -2455,7 +2472,13 @@ export async function publishDouyin({ port, item, mode, steps, stopBeforeClick =
       step(verified.timedOut ? '后台核对 90 秒没返回（浏览器还在转圈），先按已提交记，稍后回内容管理再看一眼' : '抖音后台还没看到这条的定时状态，稍后再刷新看一下')
     }
   }
-  const url = (settle && settle.signal && settle.signal.url) || (await evaluate(session, 'location.href'))
+  let url = (settle && settle.signal && settle.signal.url) || ''
+  if (!url) {
+    url = await Promise.race([
+      evaluate(session, 'location.href').catch(() => ''),
+      sleep(8000).then(() => ''),
+    ]) || '未知（页面转圈，没读到地址）'
+  }
   const doneText = mode === 'schedule' ? `抖音定时发布已提交（时间 ${scheduledValue || '见页面'}）` : '抖音已发布成功'
   const failText = settle && settle.message ? settle.message : '点了「发布」，但没读到抖音回执'
   return {
@@ -2609,6 +2632,9 @@ async function clickPublishUntilDone(session, platform, step, options = {}) {
       if (method !== 'POST') return
       // 埋点/日志类请求不算；只有真正的发布接口才算交卷
       if (/mon\.|log|track|report|monitor|\/api\/v1\//i.test(url) && !/publish|create|submit|post/i.test(url)) return
+      // 上传分片/初始化/提交（CommitUploadInner、UploadInner 等）只是上传素材，不是「发布」交卷；
+      // 放到内容管理后作品确实出现了，这里不能再算。
+      if (/vod\.bytedanceapi\.com|Action=(CommitUpload|ApplyUpload|UploadInner)|upload/i.test(url)) return
       if (/publish|create|submit|aweme|article/i.test(url)) postUrl = url
     }
   })
@@ -5054,15 +5080,15 @@ export async function publishXiaohongshu({ port, item, mode = 'schedule', steps,
 export async function status({ dir, port }) {
   const info = await version(port)
   const exe = exeOf(dir)
-  const isChrome = /chrome\.exe$/i.test(exe)
-  const profile = currentProfile || (isChrome ? DEFAULT_CHROME_PROFILE : DEFAULT_360_PROFILE)
+  const kind = kindOf(exe)
+  const profile = currentProfile || (kind === 'chrome' ? DEFAULT_CHROME_PROFILE : kind === '360ChromeX' ? profileFor(dir) : DEFAULT_360_PROFILE)
   const running = await hasOurProcess(profile)
   return {
     exe,
     dir,
     port,
     profile,
-    browser: isChrome ? 'chrome' : '360se',
+    browser: kind,
     browserRunning: running,
     cdp: info ? info.Browser : '',
     tabs: info ? (await targets(port)).filter((t) => t.type === 'page').map((t) => ({ title: t.title, url: t.url })) : [],

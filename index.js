@@ -11,7 +11,7 @@
  * bridge endpoint the user configures.
  */
 import { spawn } from 'node:child_process'
-import { copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
@@ -61,7 +61,8 @@ function sortPlatforms(platforms) {
 }
 
 /** The user's default browser install dir, used by the browser half. */
-const DEFAULT_BROWSER_DIR = join(process.env.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application')
+// 默认用 360 安全浏览器：它一直是用户日常登录账号的那个浏览器，登录态现成。
+const DEFAULT_BROWSER_DIR = join(homedir(), 'AppData', 'Roaming', '360se6', 'Application')
 
 function dataDirectory() {
   const home = process.env.DSH_HOME || join(homedir(), '.dsh')
@@ -228,6 +229,23 @@ function loadState() {
     if (parsed.draft && typeof parsed.draft === 'object') state.draft = parsed.draft
     if (parsed.settings && typeof parsed.settings === 'object') {
       state.settings = { ...state.settings, ...parsed.settings }
+    }
+    // 浏览器目录必须是「目录」，历史上出现过被填成 chrome.exe 全路径的情况，
+    // 那样 exeOf() 会拼成 …\chrome.exe\chrome.exe，启动永远失败。
+    const rawDir = String(state.settings.browserDir || '').trim()
+    if (/\.exe$/i.test(rawDir)) {
+      // 存的不是目录而是 exe 全路径，属于坏数据：直接按默认（360se）重置，不视为用户选择。
+      state.settings.browserDir = DEFAULT_BROWSER_DIR
+    }
+    // 用户要求默认回到 360 安全浏览器（它的登录态现成）。
+    // 旧状态里存的是 Chrome 路径，这里做一次静默迁移；只有用户在面板里显式改过（browserDirLocked）
+    // 才保留，避免以后想换回 Chrome 又被改回去。
+    if (!state.settings.browserDirLocked) {
+      const dir360 = join(homedir(), 'AppData', 'Roaming', '360se6', 'Application')
+      const stored = String(state.settings.browserDir || '')
+      if ((!stored || /[\\/]Google[\\/]Chrome[\\/]/i.test(stored)) && existsSync(join(dir360, '360se.exe'))) {
+        state.settings.browserDir = dir360
+      }
     }
     // 「不占屏幕 / 显示隐藏浏览器」已按用户要求推翻，清掉旧状态里残留的开关。
     delete state.settings.browserVisible
@@ -878,7 +896,23 @@ async function pushWithRetries(state, item, platform, reason, options = {}) {
   let outcome = null
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     if (globalThis.__videoPublisherAbort) {
-      return outcome || { status: 'failed', message: '已被手动停止，这一步没有执行' }
+      // 以前这里只把结果返回给 dispatchItem，dispatchItem 又把返回值丢掉了，
+      // 于是用户点了发布却什么都不发生（状态还是 draft、动作记录为空）。
+      // 现在把「这一步被停止标记拦住」写进这条视频的记录里，面板上能直接看到原因。
+      const why = globalThis.__videoPublisherAbort.reason || '用户点了「停止发布」'
+      const message = `已被手动停止（${why}），这一步没有执行；点「已停止 · 继续」解除后再发布`
+      const stoppedOutcome = outcome || { status: 'failed', message }
+      if (!outcome) {
+        item.channelResult = message
+        item.attempts = [
+          { at: new Date().toISOString(), reason, platform, result: 'failed', message, steps: [message] },
+          ...(item.attempts || []),
+        ].slice(0, 20)
+        if (item.status !== 'published') item.status = 'failed'
+        item.updatedAt = new Date().toISOString()
+        saveState(state)
+      }
+      return stoppedOutcome
     }
     if (attempt > 1) {
       delete item.outcomes[platform]
@@ -1004,6 +1038,9 @@ export function apply(ctx) {
             const item = findItem(state, id)
             if (!item) return jsonResponse({ ok: false, message: '没有这条视频' }, 404)
             if (!item.title.trim()) return jsonResponse({ ok: false, message: '先写标题再发布' }, 400)
+            // 用户又点了「发布」= 明确要继续，先把上一次「停止发布」留下的全局停止标记清掉，
+            // 否则 pushWithRetries 第一行就会退出，什么都不会发生。
+            if (globalThis.__videoPublisherAbort) globalThis.__videoPublisherAbort = null
             // payload.mode = 'schedule' 表示「按定时时间提交到平台」（会真的点平台发布按钮去建定时任务），
             // 不传就是立即发布。
             const submitMode = payload.mode === 'schedule' ? 'schedule' : 'publish'
@@ -1045,6 +1082,8 @@ export function apply(ctx) {
             if (globalThis.__videoPublisherBatch) {
               return jsonResponse({ ok: false, message: '上一批还在跑，等它结束（点「松开卡住的发布锁」可以强行放开）' }, 409)
             }
+            // 开始新一批 = 用户明确要继续，清掉停止标记（同上）。
+            if (globalThis.__videoPublisherAbort) globalThis.__videoPublisherAbort = null
             const dry = payload.dry === true
             const queue = state.items
               .filter((item) => item.status !== 'published' && item.status !== 'publishing')
@@ -1213,7 +1252,97 @@ export function apply(ctx) {
             })
           }
 
-          case 'reset': {
+  // 把用户日常 Chrome 里的登录态搬进插件专用 profile。
+  // 插件启动的 Chrome 用的是独立 --user-data-dir（Chrome 136+ 不允许对默认 profile 开调试端口），
+  // 所以「在平时的 Chrome 里登录」不会自动生效，必须复制一次 Cookie / Login Data。
+  case 'importProfile': {
+    const targetDir = settings.browserDir || DEFAULT_BROWSER_DIR
+    const targetProfile = browser.profileFor(targetDir)
+    if (/360se/i.test(targetProfile)) {
+      return {
+        ok: false,
+        message: '当前用的是 360 安全浏览器，它直接用你自己的登录数据（不需要导入）；只有切到 Chrome 时才需要点「导入 Chrome 登录态」。',
+      }
+    }
+    const localAppData = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')
+    const sourceRoot = asString(payload.sourceDir) || join(localAppData, 'Google', 'Chrome', 'User Data')
+    if (!existsSync(sourceRoot)) {
+      return { ok: false, message: `没找到 Chrome 用户目录：${sourceRoot}` }
+    }
+    if (!targetProfile) {
+      return { ok: false, message: '没有可用的插件专用 profile 目录（请先设置浏览器目录为 Chrome）' }
+    }
+    let copied = 0
+    const failed = []
+    const copyOne = (from, to) => {
+      try {
+        mkdirSync(dirname(to), { recursive: true })
+        copyFileSync(from, to)
+        copied += 1
+      } catch (error) {
+        failed.push(`${from.slice(sourceRoot.length + 1)}（${error.code || error.message}）`)
+      }
+    }
+    const items = [
+      'Local State',
+      'Default/Cookies',
+      'Default/Network',
+      'Default/Local Storage',
+      'Default/Login Data',
+      'Default/Login Data For Account',
+      'Default/Web Data',
+    ]
+    mkdirSync(targetProfile, { recursive: true })
+    for (const item of items) {
+      const from = join(sourceRoot, item)
+      const to = join(targetProfile, item)
+      if (!existsSync(from)) continue
+      if (statSync(from).isDirectory()) {
+        const stack = [[from, to]]
+        while (stack.length) {
+          const [dir, dest] = stack.pop()
+          let names = []
+          try {
+            names = readdirSync(dir)
+          } catch {
+            continue
+          }
+          for (const name of names) {
+            const sub = join(dir, name)
+            const subDest = join(dest, name)
+            let info = null
+            try {
+              info = statSync(sub)
+            } catch {
+              continue
+            }
+            if (info.isDirectory()) stack.push([sub, subDest])
+            else copyOne(sub, subDest)
+          }
+        }
+      } else {
+        copyOne(from, to)
+      }
+    }
+    if (!copied) {
+      return {
+        ok: false,
+        message: `一个文件都没复制成——多半是 Chrome 还开着把 Cookie 锁住了。先完全退出 Chrome（任务栏里也关掉），再点一次。失败的：${failed.slice(0, 3).join('、')}`,
+        failed,
+        target: targetProfile,
+      }
+    }
+    return {
+      ok: true,
+      message: `已从 ${sourceRoot} 复制 ${copied} 个文件到插件专用浏览器；点「重启浏览器（带调试端口）」后就是登录状态${failed.length ? `（${failed.length} 个被占用跳过）` : ''}`,
+      copied,
+      failed,
+      source: sourceRoot,
+      target: targetProfile,
+    }
+  }
+
+  case 'reset': {
             // 用户要求「重新跑一遍」时用：把指定（或全部）视频的提交记录清空，
             // 否则 dispatchPlatformInner 的重复提交护栏会认为「已经定时成功」，什么都不会再发。
             const ids = Array.isArray(payload.ids) ? payload.ids.map((id) => asString(id)).filter(Boolean) : []
@@ -1311,7 +1440,13 @@ export function apply(ctx) {
               const platforms = asStringArray(incoming.defaultPlatforms).filter(id => PLATFORMS[id])
               state.settings.defaultPlatforms = platforms.length > 0 ? platforms : ['douyin']
             }
-            if (incoming.browserDir !== undefined) state.settings.browserDir = asString(incoming.browserDir, DEFAULT_BROWSER_DIR)
+    if (incoming.browserDir !== undefined) {
+      const nextDir = asString(incoming.browserDir, DEFAULT_BROWSER_DIR).trim()
+      // 有人会把 exe 全路径贴进来，这里自动取所在目录，省得再踩一次「找不到浏览器」。
+      state.settings.browserDir = /\.exe$/i.test(nextDir) ? dirname(nextDir) : nextDir
+      // 用户手动指定过浏览器就记下来，下次加载不再自动迁回 360。
+      state.settings.browserDirLocked = true
+    }
             if (incoming.browserPort !== undefined) {
               const port = Number(incoming.browserPort)
               if (Number.isFinite(port) && port > 0 && port < 65_536) state.settings.browserPort = Math.trunc(port)
@@ -1751,6 +1886,7 @@ export function apply(ctx) {
         }
 
         case 'batch': {
+          if (globalThis.__videoPublisherAbort) globalThis.__videoPublisherAbort = null
           const dry = args.dry === true || args.dryRun === true
           const queue = state.items
             .filter(item => item.status !== 'published' && item.status !== 'publishing')
@@ -1790,6 +1926,7 @@ export function apply(ctx) {
           const item = findItem(state, id)
           if (!item) return { ok: false, message: `没有 id 为 ${id || '(空)'} 的视频` }
           if (!item.title.trim()) return { ok: false, message: '先写标题再发布' }
+          if (globalThis.__videoPublisherAbort) globalThis.__videoPublisherAbort = null
           resetDispatch(item)
           await dispatchItem(state, item, 'agent')
           return { ok: true, message: item.channelResult || '已发布', item: describe(item) }
