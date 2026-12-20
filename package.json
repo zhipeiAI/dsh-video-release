@@ -1,6 +1,6 @@
 {
   "name": "@zhipeiAI/dsh-video-release",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": false,
   "description": "视频发布台：上传、标题标签、定时发布、合集，带左侧栏入口",
   "type": "module",  
